@@ -1,19 +1,9 @@
 <!DOCTYPE html>
 <html lang="fa" dir="rtl">
 <head>
-  <link rel="apple-touch-icon" href="./geymat-zendeh-apple-touch-icon.png">
-
-<meta name="apple-mobile-web-app-capable" content="yes">
-
-<meta name="apple-mobile-web-app-title" content="قیمت زنده">
-
-<meta name="theme-color" content="#080D18">
 <meta charset="utf-8">
-<meta name="google-site-verification" content="5jnugvX-79_tYfM1m9hfSs5aKKMimg0HUmGYfAMrkZI" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0b1220">
-<meta name="description" content="نمایش قیمت ارز، طلا، سکه، رمزارز و بازارهای جهانی به همراه ماشین‌حساب تبدیل.">
-<meta name="robots" content="index,follow">
 <title>قیمت لحظه‌ای بازار</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;600;800&display=swap" rel="stylesheet">
@@ -112,7 +102,6 @@ footer{margin:26px 6px 0;font-size:11px;color:var(--muted);text-align:center;lin
     <div class="acts">
       <button id="bTheme" type="button" title="تغییر تم">🌓</button>
       <button id="bCopy" type="button" title="اشتراک‌گذاری قیمت‌ها">📤</button>
-      <select id="ivl" aria-label="بازه بروزرسانی"><option value="30">۳۰ ثانیه</option><option value="60">۱ دقیقه</option><option value="300">۵ دقیقه</option></select>
     </div>
   </div>
   <div class="chips" id="chips"></div>
@@ -124,8 +113,7 @@ footer{margin:26px 6px 0;font-size:11px;color:var(--muted);text-align:center;lin
     <div class="cres" id="cRes">—</div>
   </div>
   <footer>
-    منبع داده‌ها: <a href="https://www.tgju.org/" target="_blank" rel="noopener noreferrer" style="color:inherit">TGJU</a><br>
-    قیمت‌ها ممکن است با تأخیر یا اختلال در منبع داده نمایش داده شوند.
+    <b></b>  tgju.org<br>
    
   </footer>
 </div>
@@ -188,14 +176,17 @@ var PROXIES = [
   function(u){return "https://corsproxy.io/?"+encodeURIComponent(u);}
 ];
 var CACHE_KEY = "qz_cache_v1";
-var REFRESH_MS = 60000;
+var REFRESH_MS = 60000;   /* بروزرسانی خودکار: هر ۱ دقیقه */
+var RETRY_MS = 15000;     /* در صورت خطا: تلاش مجدد بعد از ۱۵ ثانیه */
+var WATCHDOG_MS = 60000;  /* اگر درخواستی بیش از این گیر کند، رها می‌شود */
+var RELOAD_MS = 6*3600*1000; /* بارگذاری مجدد کامل صفحه هر ۶ ساعت */
 
 var $ = function(id){return document.getElementById(id);};
 var root=$("root"), btn=$("btn"), dot=$("dot"), stxt=$("stxt"), banner=$("banner");
-var loading=false, lastData=null, LAST=[], tab="all", query="", rev=false, ivl=60, timer=null;
+var loading=false, loadStart=0, nextAt=0, lastOkTs=0, stKind="", stBase="", lastData=null, LAST=[], tab="all", query="", rev=false;
 function sget(k,d){try{var v=localStorage.getItem(k);return v?JSON.parse(v):d;}catch(e){return d;}}
 function sset(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch(e){}}
-var fav=sget("qz_fav",{}), hist=sget("qz_hist",{}); ivl=sget("qz_ivl",60);
+var fav=sget("qz_fav",{}), hist=sget("qz_hist",{});
 function norm(t){return String(t).replace(/ي/g,"ی").replace(/ك/g,"ک").replace(/\s/g,"").toLowerCase();}
 
 /* ---------- helpers ---------- */
@@ -254,7 +245,7 @@ function fetchPrices(){
   function next(){
     if(idx>=attempts.length) return Promise.reject(new Error("all failed"));
     var u=attempts[idx++];
-    return timeoutFetch(u,9000).then(validate).catch(next);
+    return timeoutFetch(u,6000).then(validate).catch(next);
   }
   return next();
 }
@@ -327,7 +318,9 @@ function paint(cur){
   var old={};
   var els=root.querySelectorAll(".card[data-id]");
   for(var i=0;i<els.length;i++) old[els[i].getAttribute("data-id")]=els[i].getAttribute("data-v");
+  var sy=window.pageYOffset||0;
   root.innerHTML=build(cur);
+  window.scrollTo(0,sy);
   var n=root.querySelectorAll(".card[data-id]");
   for(var j=0;j<n.length;j++){
     var id=n[j].getAttribute("data-id"), v=n[j].getAttribute("data-v");
@@ -339,7 +332,16 @@ function timeFa(ts){
   catch(e){return new Date(ts).toLocaleTimeString("fa-IR");}
 }
 function setStatus(kind,text){
-  dot.className="dot"+(kind?" "+kind:""); stxt.textContent=text;
+  stKind=kind; stBase=text; renderStatus();
+}
+function renderStatus(){
+  dot.className="dot"+(stKind?" "+stKind:"");
+  var t=stBase;
+  if(nextAt && !loading){
+    var left=Math.max(0,Math.ceil((nextAt-Date.now())/1000));
+    t+=" · بروزرسانی بعدی تا "+faNum.format(left)+" ثانیه";
+  }
+  stxt.textContent=t;
 }
 function saveCache(cur){
   try{ localStorage.setItem(CACHE_KEY,JSON.stringify({ts:Date.now(),cur:cur})); }catch(e){}
@@ -350,13 +352,16 @@ function loadCache(){
 
 /* ---------- main loop ---------- */
 function refresh(manual){
-  if(loading) return; loading=true;
+  if(loading){ if(Date.now()-loadStart<WATCHDOG_MS) return; }
+  loading=true; loadStart=Date.now();
   btn.classList.add("spin");
   if(!lastData) setStatus("","در حال دریافت قیمت‌ها…");
   fetchPrices().then(function(cur){
     lastData=cur; saveCache(cur); record(items(cur)); repaint();
     banner.classList.remove("show");
-    setStatus("ok","بروزرسانی شد · ساعت "+timeFa(Date.now()));
+    lastOkTs=Date.now();
+    loading=false; nextAt=Date.now()+REFRESH_MS;
+    setStatus("ok","بروزرسانی شد · ساعت "+timeFa(lastOkTs));
   }).catch(function(){
     var c=loadCache();
     if(!lastData && c){
@@ -371,15 +376,28 @@ function refresh(manual){
       banner.textContent="بروزرسانی ناموفق بود؛ قیمت‌های قبلی نمایش داده می‌شود.";
       banner.classList.add("show");
     }
-    setStatus("err","خطا در اتصال — تلاش مجدد خودکار انجام می‌شود");
+    loading=false; nextAt=Date.now()+RETRY_MS;
+    setStatus("err","خطا در اتصال — تلاش مجدد خودکار");
   }).then(function(){
     loading=false; btn.classList.remove("spin");
+    renderStatus();
   });
 }
 btn.addEventListener("click",function(){refresh(true);});
-document.addEventListener("visibilitychange",function(){ if(!document.hidden) refresh(false); });
+document.addEventListener("visibilitychange",function(){ if(!document.hidden){ wake(); if(Date.now()>=nextAt-5000) refresh(false); } });
 window.addEventListener("online",function(){refresh(false);});
-function sched(){clearTimeout(timer);timer=setTimeout(function(){if(!document.hidden)refresh(false);sched();},ivl*1000);}
+/* حلقهٔ اصلی: هر ثانیه چک می‌کند؛ با Date.now کار می‌کند تا حتی اگر مرورگر تلویزیون تایمر را کند کرد، بروزرسانی از قلم نیفتد */
+function loop(){
+  if(loading && Date.now()-loadStart>=WATCHDOG_MS){ loading=false; btn.classList.remove("spin"); }
+  if(!loading && Date.now()>=nextAt) refresh(false);
+  else renderStatus();
+}
+setInterval(loop,1000);
+/* جلوگیری از خاموش‌شدن صفحه (در مرورگرهایی که پشتیبانی می‌کنند) */
+function wake(){ try{ if(navigator.wakeLock) navigator.wakeLock.request("screen").catch(function(){}); }catch(e){} }
+wake();
+/* بارگذاری مجدد کامل صفحه برای پایداری ۲۴ ساعته روی تلویزیون */
+setTimeout(function(){ location.reload(); },RELOAD_MS);
 function fillSel(){
   var el=$("cSel"),cv=el.value,h="";
   LAST.forEach(function(x){if(x.d&&isFinite(x.d.toman))h+='<option value="'+x.def.id+'">'+esc(x.def.n)+'</option>';});
@@ -418,8 +436,7 @@ $("bCopy").onclick=function(){
   else if(navigator.clipboard){navigator.clipboard.writeText(t).then(function(){alert("قیمت‌ها کپی شد");});}
   else{prompt("کپی کنید:",t);}
 };
-var iv=$("ivl");iv.value=String(ivl);iv.onchange=function(){ivl=+iv.value;sset("qz_ivl",ivl);sched();};
-chips();sched();
+chips();
 
 skeleton();
 refresh(false);
